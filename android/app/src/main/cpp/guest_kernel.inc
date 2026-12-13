@@ -374,6 +374,41 @@ void closeHandle(){if(closeGuestFile(arg(0))||moduleSnapshots.erase(arg(0))||ker
 struct RegistryValue {uint32_t type;std::vector<uint8_t> bytes;};
 std::map<std::string,RegistryValue> gameRegistry;
 std::map<uint32_t,bool> registryHandles;
+// Portable persistence: the guest's registry lives only in this map, so graphics options and controller
+// bindings the game stores there vanished on every exit. Mirror it to a small text file.
+static const std::string& registryStorePath(){
+    static const std::string path=[]{
+        const char* env=std::getenv("NFSU1_REGISTRY");
+        if(env&&*env)return std::string(env);
+        const char* home=std::getenv("HOME");std::string root(home?home:".");
+        root+="/.config/nfsu1";::mkdir(root.c_str(),0755);
+        return root+"/registry.ini";
+    }();
+    return path;
+}
+static void registrySave(){
+    std::ofstream out(registryStorePath(),std::ios::trunc);
+    if(!out)return;
+    for(const auto& entry: gameRegistry){
+        out<<entry.second.type<<'|'<<entry.first<<'|';
+        out<<std::hex<<std::setfill('0');
+        for(uint8_t byte: entry.second.bytes)out<<std::setw(2)<<static_cast<unsigned>(byte);
+        out<<'\n';
+    }
+}
+static void registryLoad(){
+    std::ifstream in(registryStorePath());
+    std::string line;
+    while(std::getline(in,line)){
+        auto first=line.find('|');auto second=first==std::string::npos?first:line.find('|',first+1);
+        if(first==std::string::npos||second==std::string::npos)continue;
+        uint32_t type=static_cast<uint32_t>(std::strtoul(line.substr(0,first).c_str(),nullptr,10));
+        std::string name=line.substr(first+1,second-first-1);
+        std::vector<uint8_t> bytes;
+        for(size_t i=second+1;i+1<line.size();i+=2)bytes.push_back(static_cast<uint8_t>(std::strtoul(line.substr(i,2).c_str(),nullptr,16)));
+        gameRegistry[name]=RegistryValue{type,std::move(bytes)};
+    }
+}
 uint32_t nextRegistryHandle=0xf0050000;
 void registryOpen(uint32_t output,uint32_t argc){
     auto key=lower(guestString(arg(1)));
@@ -413,6 +448,7 @@ void registryOpen(uint32_t output,uint32_t argc){
                 start=end+1;
             }
         }
+        registryLoad();
     }
     uint32_t handle=nextRegistryHandle++;registryHandles.emplace(handle,true);write32(output,handle);ret(0,argc);
 }
@@ -431,7 +467,8 @@ void regSetValueExA(){
     if(!registryHandles.count(arg(0))){ret(6,6);return;}
     uint32_t size=arg(5);if(size>1048576){ret(87,6);return;}
     RegistryValue value{arg(3),std::vector<uint8_t>(size)};if(size)std::memcpy(value.bytes.data(),ptr(arg(4),size),size);
-    gameRegistry[lower(guestString(arg(1)))]=std::move(value);ret(0,6);
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Registry set %s type=%u bytes=%u",lower(guestString(arg(1))).c_str(),arg(3),size);
+    gameRegistry[lower(guestString(arg(1)))]=std::move(value);registrySave();ret(0,6);
 }
 #include "guest_charset.inc"
 #include "guest_resources.inc"

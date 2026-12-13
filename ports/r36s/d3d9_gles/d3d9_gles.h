@@ -18,6 +18,8 @@ typedef void* SDL_GLContext;
 #include "gl_state_cache.h"
 
 #include <atomic>
+#include <mutex>
+#include <unordered_set>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -55,12 +57,22 @@ inline HRESULT glesGetDevice(IDirect3DDevice9** ppDevice) {
     return D3D_OK;
 }
 
+// Live D3D9 COM objects. The guest frees textures/shaders at race end but can keep using the pointers
+// it left bound, so every place that dereferences such a pointer checks membership here first.
+inline std::unordered_set<const void*>& d3d9LiveObjects() { static std::unordered_set<const void*> objects; return objects; }
+inline std::mutex& d3d9LiveObjectsMutex() { static std::mutex mutex; return mutex; }
+inline bool d3d9ObjectAlive(const void* object) {
+    if (!object) return false;
+    std::lock_guard<std::mutex> lock(d3d9LiveObjectsMutex());
+    return d3d9LiveObjects().count(object) != 0;
+}
+
 // Base template for lightweight COM object implementation
 template <typename BaseInterface>
 class D3D9ComObject : public BaseInterface {
 public:
-    D3D9ComObject() : m_refCount(1) {}
-    virtual ~D3D9ComObject() = default;
+    D3D9ComObject() : m_refCount(1) { std::lock_guard<std::mutex> lock(d3d9LiveObjectsMutex()); d3d9LiveObjects().insert(this); }
+    virtual ~D3D9ComObject() { std::lock_guard<std::mutex> lock(d3d9LiveObjectsMutex()); d3d9LiveObjects().erase(this); }
 
     STDMETHOD(QueryInterface)(REFIID riid, void** ppvObj) override {
         if (!ppvObj) return E_POINTER;

@@ -57,6 +57,16 @@ void createFile(){
     int options=access&0x40000000u?(access&0x80000000u?O_RDWR:O_WRONLY):O_RDONLY;
     switch(disposition){case 1:options|=O_CREAT|O_EXCL;break;case 2:options|=O_CREAT|O_TRUNC;break;case 3:break;case 4:options|=O_CREAT;break;case 5:options|=O_TRUNC;break;default:lastError=87;ret(UINT32_MAX,7);return;}
     bool existed=std::filesystem::exists(path);
+    // Windows paths are case-insensitive; the guest writes TROYAN32.cfg and later opens Troyan32.cfg.
+    // Without this the profile load hits a missing file and the game crashes.
+    if(!existed){
+        std::error_code error;auto directory=path.parent_path();if(directory.empty())directory=hostGameRoot;
+        const auto wanted=lower(path.filename().string());
+        for(const auto& entry: std::filesystem::directory_iterator(directory, error)){
+            if(error)break;
+            if(lower(entry.path().filename().string())==wanted){path=entry.path();existed=true;break;}
+        }
+    }
     int descriptor=disposition==3&&!(access&0x40000000u)&&discCheckSwitch(path) ? ::open("/dev/null",O_RDONLY|O_CLOEXEC) : ::open(path.c_str(),options|O_CLOEXEC,0600);
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest file %s access=%x disposition=%u handle=%08x",path.filename().string().c_str(),access,disposition,descriptor<0?0u:nextFileHandle);
     if(descriptor<0){lastError=fileError();ret(UINT32_MAX,7);return;}uint32_t handle=nextFileHandle++;fileHandles.emplace(handle,descriptor);if(lower(path.extension().string())==".ast")streamFileHandles.insert(handle);lastError=(disposition==2||disposition==4)&&existed?183:0;ret(handle,7);

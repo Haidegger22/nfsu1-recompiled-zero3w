@@ -235,7 +235,10 @@ private:
     void applyViewportAndScissor();
     void applyRenderStates();
     void applyTextures(const struct ShaderVariant* psVariant, bool ffpPS, int ffpStages);
-    void applySamplerParams(int stage, IDirect3DBaseTexture9* tex);
+    // Slot accessor that drops textures the guest already released (their memory is zeroed, vtable null).
+    IDirect3DBaseTexture9* boundTexture(int stage);
+    void applySamplerParams(int stage, GLTextureObject* obj);
+    void cacheBoundTexture(DWORD stage, IDirect3DBaseTexture9* texture);
     const std::vector<D3DVERTEXELEMENT9>& currentElements();
     void traceDraw(const char* kind, UINT prims);
     void noteUnimplemented(const char* what);
@@ -282,6 +285,11 @@ private:
     std::unordered_map<DWORD, std::vector<D3DVERTEXELEMENT9>> m_fvfElements;
 
     IDirect3DBaseTexture9* m_boundTextures[kMaxStages]{};
+    // Snapshot taken when the guest calls SetTexture. The game frees its textures on race exit but can
+    // leave them bound, so at draw time the object pointers may dangle: kind/id/obj keep what we need.
+    GLTextureObject* m_boundTextureObj[kMaxStages]{};
+    uint8_t m_boundTextureKind[kMaxStages]{};   // 0 = none, 1 = 2D, 2 = cube
+    GLuint m_boundTextureId[kMaxStages]{};
     DWORD m_rs[kMaxRS]{};
     DWORD m_ss[kMaxStages][kMaxSS]{};
     DWORD m_tss[kMaxTSS][kMaxTSSType]{};

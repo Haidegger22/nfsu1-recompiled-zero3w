@@ -14,6 +14,7 @@ extern "C" int __llvm_profile_write_file(void) __attribute__((weak));  // clang 
 #include <filesystem>
 #include <algorithm>
 #include <atomic>
+#include <map>
 
 #include "guest_runtime.h"
 #include "guest_memory.h"
@@ -306,6 +307,18 @@ unsigned scanFromKeycode(SDL_Keycode key) {
         case SDLK_LSHIFT: case SDLK_RSHIFT: return 0x2a;
         case SDLK_LCTRL: case SDLK_RCTRL: return 0x1d;
         case SDLK_TAB: return 0x0f;
+        // Numpad: same set-1 scancodes Windows uses for the numeric keypad.
+        case SDLK_KP_0: return 0x52;
+        case SDLK_KP_1: return 0x4f;
+        case SDLK_KP_2: return 0x50;
+        case SDLK_KP_3: return 0x51;
+        case SDLK_KP_4: return 0x4b;
+        case SDLK_KP_5: return 0x4c;
+        case SDLK_KP_6: return 0x4d;
+        case SDLK_KP_7: return 0x47;
+        case SDLK_KP_8: return 0x48;
+        case SDLK_KP_9: return 0x49;
+        case SDLK_KP_PERIOD: return 0x53;
         default: {
             if (key >= SDLK_a && key <= SDLK_z) {
                 static const unsigned letters[] = {
@@ -320,6 +333,40 @@ unsigned scanFromKeycode(SDL_Keycode key) {
             return 0;
         }
     }
+}
+
+// The guest keeps its keyboard bindings in memory only (its own controls menu never writes them to the
+// save profile), so every launch starts from the defaults. This table lets the launcher translate the
+// player's keys into the default PC scancodes the game expects for the same action; it is applied only
+// while driving, so menus keep their own Enter/Space/arrows. A source key may send several targets
+// ("=26,39"), which covers actions whose default binding differs between releases.
+static std::map<unsigned, std::vector<unsigned>>& keyRemap() { static std::map<unsigned, std::vector<unsigned>> table; return table; }
+static void loadKeyRemap() {
+    static bool loaded = false;
+    if (loaded) return;
+    loaded = true;
+    const char* env = std::getenv("NFSU1_KEYMAP");
+    const char* home = std::getenv("HOME");
+    const std::string path = env && *env ? env : std::string(home ? home : ".") + "/.config/nfsu1/keymap.ini";
+    std::FILE* file = std::fopen(path.c_str(), "r");
+    if (!file) return;
+    char line[128];
+    while (std::fgets(line, sizeof line, file)) {
+        if (char* hash = std::strchr(line, '#')) *hash = 0;
+        char* eq = std::strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        const unsigned from = static_cast<unsigned>(std::strtoul(line, nullptr, 16));
+        if (!from || from >= 256) continue;
+        std::vector<unsigned> targets;
+        for (char* token = std::strtok(eq + 1, ", \t\r\n"); token; token = std::strtok(nullptr, ", \t\r\n")) {
+            const unsigned to = static_cast<unsigned>(std::strtoul(token, nullptr, 16));
+            if (to && to < 256) targets.push_back(to);
+        }
+        if (!targets.empty()) keyRemap()[from] = targets;
+    }
+    std::fclose(file);
+    std::printf("[NFSU1] key remap: %zu entries from %s\n", keyRemap().size(), path.c_str());
 }
 
 std::string findGamePath(int argc, char** argv) {
@@ -536,6 +583,10 @@ int main(int argc, char** argv) {
     // In KMSDRM, SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN automatically renders full-panel.
     // Never use SDL_WINDOW_FULLSCREEN_DESKTOP as it triggers DRM CRTC mode re-probing which blanks the screen.
     Uint32 windowFlags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN;
+    // On a desktop X11 session the WM decorates and offsets the window, cutting the bottom of the
+    // 1024x600 panel. Ask SDL for exclusive fullscreen there; KMSDRM keeps the plain shown window.
+    if (config.fullscreen && SDL_GetCurrentVideoDriver() && std::string(SDL_GetCurrentVideoDriver()) == "x11")
+        windowFlags |= SDL_WINDOW_FULLSCREEN;
 
     g_window = SDL_CreateWindow(
         NFS_GAME_TITLE,
@@ -880,6 +931,17 @@ int main(int argc, char** argv) {
                 case SDL_KEYUP: {
                     bool down = (event.type == SDL_KEYDOWN);
                     unsigned scan = scanFromKeycode(event.key.keysym.sym);
+                    if (scan && guestDrivingControls()) {
+                        // CardKB sends Shift+L for "L": the guest must not see the Shift half of the combo,
+                        // or the remapped key no longer matches its binding. Shift is not needed while driving.
+                        if (scan == 0x2a || scan == 0x36) scan = 0;
+                        loadKeyRemap();
+                        const auto mapped = keyRemap().find(scan);
+                        if (mapped != keyRemap().end()) {
+                            for (unsigned target : mapped->second) setGuestKey(target, down);
+                            scan = 0;
+                        }
+                    }
                     if (scan) {
                         setGuestKey(scan, down);
                     }

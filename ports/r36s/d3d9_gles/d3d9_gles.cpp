@@ -617,9 +617,21 @@ void perfThreadsReport(uint32_t frames, double wallMsPerFrame, double drawMsPerF
 }
 
 // Optional per-frame draw trace: NFSU2_TRACE_FRAME=<present index>
+// Touching /tmp/nfsu_trace dumps the next presented frame as well (one shot), so a specific moment
+// (e.g. the nitro blur overlay) can be captured without knowing its frame number in advance.
 int traceFrame() {
     static int s = [] { const char* e = std::getenv("NFSU2_TRACE_FRAME"); return e ? std::atoi(e) : -1; }();
-    return s;
+    if (s >= 0) return s;
+    static uint32_t s_seenFrame = 0xFFFFFFFFu, s_shotFrame = 0xFFFFFFFFu;
+    const uint32_t now = getD3D9PresentCount();
+    if (now != s_seenFrame) {
+        s_seenFrame = now;
+        if (std::remove("/tmp/nfsu_trace") == 0) {
+            s_shotFrame = now + 1;
+            std::printf("[TRACE] one-shot frame %u requested\n", static_cast<unsigned>(s_shotFrame));
+        }
+    }
+    return s_shotFrame == now ? static_cast<int>(now) : -1;
 }
 }  // namespace
 
@@ -1640,6 +1652,17 @@ STDMETHODIMP IDirect3DDevice9GLES::CreateDepthStencilSurface(UINT Width, UINT He
 
 STDMETHODIMP IDirect3DDevice9GLES::StretchRect(IDirect3DSurface9* pSourceSurface, const RECT* pSourceRect, IDirect3DSurface9* pDestSurface, const RECT* pDestRect, D3DTEXTUREFILTERTYPE Filter) {
     noteUnimplemented("StretchRect");
+    auto describe = [&](IDirect3DSurface9* surface) {
+        if (!surface) return std::string("null");
+        auto* s = static_cast<IDirect3DSurface9GLES*>(surface);
+        char text[128];
+        std::snprintf(text, sizeof text, "%s %ux%u level=%u tex=%u target=0x%X",
+                      surface == m_defaultBackBuffer ? "backbuffer" : "surface",
+                      s->getWidth(), s->getHeight(), s->getLevel(), s->getGLTexture(), s->getTarget());
+        return std::string(text);
+    };
+    static int logged = 0;
+    if (logged++ < 40) std::printf("[D3D9] StretchRect %s -> %s\n", describe(pSourceSurface).c_str(), describe(pDestSurface).c_str());
     return D3D_OK;
 }
 
@@ -1796,6 +1819,27 @@ void IDirect3DDevice9GLES::presentBackBuffer() {
     m_fboDirty = true;
 }
 
+// Diagnostic (traced frame only): average colour left in a render target. A multi-pass effect that
+// ends up black can be followed stage by stage: the first pass whose output is black is the culprit.
+static void probeTarget(const char* tag, GLuint fbo, int w, int h, GLuint tex) {
+    if (!fbo || w <= 0 || h <= 0) return;
+    GLint prev = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    long sum[4] = {0, 0, 0, 0};
+    int count = 0;
+    unsigned char px[4] = {0, 0, 0, 0};
+    for (int i = 1; i < 8; ++i) {
+        for (int j = 1; j < 8; ++j) {
+            glReadPixels(w * i / 8, h * j / 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            sum[0] += px[0]; sum[1] += px[1]; sum[2] += px[2]; sum[3] += px[3]; ++count;
+        }
+    }
+    if (count) std::printf("[PROBE %s] %dx%d tex=%u avg=%ld,%ld,%ld a=%ld\n", tag, w, h, tex,
+                           sum[0] / count, sum[1] / count, sum[2] / count, sum[3] / count);
+    glBindFramebuffer(GL_FRAMEBUFFER, prev);
+}
+
 void IDirect3DDevice9GLES::bindRenderTarget() {
     IDirect3DSurface9GLES* rt = m_currentRenderTarget ? m_currentRenderTarget : m_defaultBackBuffer;
     const bool offscreen = rt != m_defaultBackBuffer && rt->getGLTexture() != 0;
@@ -1826,6 +1870,10 @@ void IDirect3DDevice9GLES::bindRenderTarget() {
 STDMETHODIMP IDirect3DDevice9GLES::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9* pRenderTarget) {
     if (RenderTargetIndex != 0) return pRenderTarget ? D3DERR_INVALIDCALL : D3D_OK;
     if (!pRenderTarget) return D3DERR_INVALIDCALL;
+    if (traceFrame() >= 0 && m_currentRenderTarget && m_currentRenderTarget != m_defaultBackBuffer &&
+        m_currentRenderTarget->getGLTexture())
+        probeTarget("rt-leave", m_fbo, static_cast<int>(m_currentRenderTarget->getWidth()),
+                    static_cast<int>(m_currentRenderTarget->getHeight()), m_currentRenderTarget->getGLTexture());
     m_currentRenderTarget = static_cast<IDirect3DSurface9GLES*>(pRenderTarget);
     static int s_rtCount = 0;
     if (s_rtCount++ < 20 && m_currentRenderTarget != m_defaultBackBuffer) {
@@ -2006,6 +2054,7 @@ STDMETHODIMP IDirect3DDevice9GLES::SetTexture(DWORD Stage, IDirect3DBaseTexture9
     if (Stage >= kMaxStages) return D3DERR_INVALIDCALL;
     if (m_recording) { m_recording->textures[Stage] = pTexture; return D3D_OK; }
     m_boundTextures[Stage] = pTexture;
+    cacheBoundTexture(Stage, pTexture);
     return D3D_OK;
 }
 
@@ -2540,6 +2589,20 @@ void IDirect3DDevice9GLES::applyRenderStates() {
         glEnable(GL_BLEND);
         bool usesConstant = false;
         DWORD src = m_rs[D3DRS_SRCBLEND], dst = m_rs[D3DRS_DESTBLEND];
+        // NFSU1's motion-blur downsample passes arrive with SRCBLEND=ZERO and DESTBLEND=BLENDFACTOR:
+        // blending then can never write a pixel, so those targets stay black and the world goes black
+        // while nitro is held. Composite such a pass as a plain copy — but only for offscreen targets
+        // smaller than the frame, otherwise the same state legitimately means "leave the target as is"
+        // (menu fades) and forcing a copy washes the whole picture out.
+        const bool blurredChain = m_rtFlip && m_defaultBackBuffer &&
+                                  m_rtWidth * m_rtHeight < m_defaultBackBuffer->getWidth() * m_defaultBackBuffer->getHeight();
+        if (blurredChain && src == D3DBLEND_ZERO && dst == D3DBLEND_BLENDFACTOR) {
+            static int s_n = 0;
+            if (s_n++ < 5) std::printf("[D3D9 BLEND] ZERO/BLENDFACTOR pass composited as a copy (rt=%ux%u)\n",
+                                       m_rtWidth, m_rtHeight);
+            src = D3DBLEND_ONE;
+            dst = D3DBLEND_ZERO;
+        }
         if (src == D3DBLEND_BOTHSRCALPHA) { src = D3DBLEND_SRCALPHA; dst = D3DBLEND_INVSRCALPHA; }
         else if (src == D3DBLEND_BOTHINVSRCALPHA) { src = D3DBLEND_INVSRCALPHA; dst = D3DBLEND_SRCALPHA; }
         if (m_rs[D3DRS_SEPARATEALPHABLENDENABLE]) {
@@ -2588,10 +2651,7 @@ static GLint glWrap(DWORD a) {
     }
 }
 
-void IDirect3DDevice9GLES::applySamplerParams(int stage, IDirect3DBaseTexture9* tex) {
-    GLTextureObject* obj = nullptr;
-    if (tex->GetType() == D3DRTYPE_TEXTURE) obj = static_cast<IDirect3DTexture9GLES*>(tex)->glObject();
-    else if (tex->GetType() == D3DRTYPE_CUBETEXTURE) obj = static_cast<IDirect3DCubeTexture9GLES*>(tex)->glObject();
+void IDirect3DDevice9GLES::applySamplerParams(int stage, GLTextureObject* obj) {
     if (!obj) return;
     const bool npotLimited = !obj->pot && !glesCaps().npot;
     GLint wrapS = npotLimited ? GL_CLAMP_TO_EDGE : glWrap(m_ss[stage][D3DSAMP_ADDRESSU]);
@@ -2614,18 +2674,42 @@ void IDirect3DDevice9GLES::applySamplerParams(int stage, IDirect3DBaseTexture9* 
     if (c.magF != glMag) { glTexParameteri(t, GL_TEXTURE_MAG_FILTER, glMag); c.magF = glMag; }
 }
 
+IDirect3DBaseTexture9* IDirect3DDevice9GLES::boundTexture(int stage) {
+    if (stage < 0 || stage >= kMaxStages) return nullptr;
+    IDirect3DBaseTexture9* tex = m_boundTextures[stage];
+    if (tex && !d3d9ObjectAlive(tex)) { m_boundTextures[stage] = nullptr; return nullptr; }
+    return tex;
+}
+
+// Called from SetTexture while the object is certainly alive: remember its type and GL handles so the
+// draw path never has to touch a texture the guest may have freed in the meantime.
+void IDirect3DDevice9GLES::cacheBoundTexture(DWORD stage, IDirect3DBaseTexture9* texture) {
+    if (stage >= kMaxStages) return;
+    m_boundTextureObj[stage] = nullptr;
+    m_boundTextureKind[stage] = 0;
+    m_boundTextureId[stage] = 0;
+    if (!d3d9ObjectAlive(texture)) return;
+    if (texture->GetType() == D3DRTYPE_TEXTURE) {
+        auto* t = static_cast<IDirect3DTexture9GLES*>(texture);
+        m_boundTextureKind[stage] = 1; m_boundTextureId[stage] = t->getGLTexture(); m_boundTextureObj[stage] = t->glObject();
+    } else if (texture->GetType() == D3DRTYPE_CUBETEXTURE) {
+        auto* t = static_cast<IDirect3DCubeTexture9GLES*>(texture);
+        m_boundTextureKind[stage] = 2; m_boundTextureId[stage] = t->getGLTexture(); m_boundTextureObj[stage] = t->glObject();
+    }
+}
+
 void IDirect3DDevice9GLES::applyTextures(const ShaderVariant* psVariant, bool ffpPS, int ffpStages) {
     auto bindStage = [&](int stage, bool wantCube) {
         glActiveTexture(GL_TEXTURE0 + stage);
-        IDirect3DBaseTexture9* tex = m_boundTextures[stage];
-        const bool isCube = tex && tex->GetType() == D3DRTYPE_CUBETEXTURE;
-        const bool is2D = tex && tex->GetType() == D3DRTYPE_TEXTURE;
+        const bool isCube = m_boundTextureKind[stage] == 2;
+        const bool is2D = m_boundTextureKind[stage] == 1;
+        const GLuint id = m_boundTextureId[stage];
         if (wantCube) {
-            glBindTexture(GL_TEXTURE_CUBE_MAP, isCube ? static_cast<IDirect3DCubeTexture9GLES*>(tex)->getGLTexture() : m_dummyCube);
+            glBindTexture(GL_TEXTURE_CUBE_MAP, isCube ? id : m_dummyCube);
         } else {
-            glBindTexture(GL_TEXTURE_2D, is2D ? static_cast<IDirect3DTexture9GLES*>(tex)->getGLTexture() : m_dummy2D);
+            glBindTexture(GL_TEXTURE_2D, is2D ? id : m_dummy2D);
         }
-        if ((wantCube && isCube) || (!wantCube && is2D)) applySamplerParams(stage, tex);
+        if ((wantCube && isCube) || (!wantCube && is2D)) applySamplerParams(stage, m_boundTextureObj[stage]);
     };
     if (psVariant) {
         for (const auto& s : psVariant->samplers) {
@@ -2633,8 +2717,7 @@ void IDirect3DDevice9GLES::applyTextures(const ShaderVariant* psVariant, bool ff
         }
     } else if (ffpPS) {
         for (int i = 0; i < ffpStages; ++i) {
-            IDirect3DBaseTexture9* tex = m_boundTextures[i];
-            if (tex) bindStage(i, tex->GetType() == D3DRTYPE_CUBETEXTURE);
+            if (m_boundTextureKind[i]) bindStage(i, m_boundTextureKind[i] == 2);
         }
     }
     glActiveTexture(GL_TEXTURE0);
@@ -2652,7 +2735,9 @@ bool IDirect3DDevice9GLES::prepareDraw(const void* upData, UINT upStride, INT ba
 
     // ---- vertex stage ----
     // D3D9: pre-transformed vertices (XYZRHW / POSITIONT) bypass the vertex shader.
-    const bool programmableVS = m_boundVS && !hasPositionT;
+    // A shader the guest released at race end can stay bound; its vtable pointer is zeroed then.
+    auto objectAlive = [](const void* p) { return d3d9ObjectAlive(p); };
+    const bool programmableVS = objectAlive(m_boundVS) && !hasPositionT;
     const ShaderVariant* vsVar = nullptr;
     GLuint vsHandle = 0;
     // attribute location for each element (-1 = unused)
@@ -2719,10 +2804,10 @@ bool IDirect3DDevice9GLES::prepareDraw(const void* upData, UINT upStride, INT ba
     const ShaderVariant* psVar = nullptr;
     GLuint psHandle = 0;
     int ffpStages = 0;
-    if (m_boundPS) {
+    if (objectAlive(m_boundPS)) {
         uint32_t cubeMask = 0;
         for (int s = 0; s < kMaxStages; ++s) {
-            if (m_boundTextures[s] && m_boundTextures[s]->GetType() == D3DRTYPE_CUBETEXTURE) cubeMask |= 1u << s;
+            if (m_boundTextureKind[s] == 2) cubeMask |= 1u << s;
         }
         psVar = m_boundPS->getVariant(cubeMask | (fogMode << kFogShift));
         if (!psVar) return false;
@@ -2745,8 +2830,7 @@ bool IDirect3DDevice9GLES::prepareDraw(const void* upData, UINT upStride, INT ba
             f.transformFlags = m_tss[i][D3DTSS_TEXTURETRANSFORMFLAGS];
             if ((m_tss[i][D3DTSS_TEXCOORDINDEX] & 0xFFFF0000) != 0) noteUnimplemented("TSS texcoord generation (TCI_*)");
             if ((f.transformFlags & 0xFF) != D3DTTFF_DISABLE) noteUnimplemented("texture transform matrices");
-            IDirect3DBaseTexture9* tex = (i < kMaxStages) ? m_boundTextures[i] : nullptr;
-            f.texType = !tex ? 0 : (tex->GetType() == D3DRTYPE_CUBETEXTURE ? 2 : 1);
+            f.texType = (i < kMaxStages) ? m_boundTextureKind[i] : 0;
             if (ffpStages >= 4) break;
         }
         // Key of the generated program: the stage descriptions plus specular enable.
@@ -2938,7 +3022,7 @@ void IDirect3DDevice9GLES::traceDraw(const char* kind, UINT prims) {
                     fs, fe, fd, (unsigned long)m_rs[D3DRS_FOGCOLOR]);
     }
     for (int s = 0; s < 4; ++s) {
-        IDirect3DBaseTexture9* t = m_boundTextures[s];
+        IDirect3DBaseTexture9* t = boundTexture(s);
         if (!t) continue;
         D3DSURFACE_DESC d{};
         if (t->GetType() == D3DRTYPE_TEXTURE) static_cast<IDirect3DTexture9GLES*>(t)->GetLevelDesc(0, &d);
@@ -2964,11 +3048,16 @@ void IDirect3DDevice9GLES::traceDraw(const char* kind, UINT prims) {
                 std::printf("    (dumped %s)\n", fn);
             }
         }
-        std::printf("    tex%d %s %ux%u fmt=%u lv=%lu min=%lu mag=%lu mip=%lu addr=%lu,%lu\n", s,
+        const auto* level0 = t->GetType() == D3DRTYPE_TEXTURE
+            ? static_cast<IDirect3DTexture9GLES*>(t)->getSurfaceLevel(0) : nullptr;
+        const GLuint sampled = level0 ? level0->getGLTexture() : 0;
+        const GLuint rtTex = m_currentRenderTarget ? m_currentRenderTarget->getGLTexture() : 0;
+        std::printf("    tex%d %s %ux%u fmt=%u lv=%lu min=%lu mag=%lu mip=%lu addr=%lu,%lu gl=%u%s\n", s,
                     t->GetType() == D3DRTYPE_CUBETEXTURE ? "cube" : "2d", d.Width, d.Height, static_cast<unsigned>(d.Format),
                     static_cast<unsigned long>(t->GetLevelCount()), static_cast<unsigned long>(m_ss[s][D3DSAMP_MINFILTER]),
                     static_cast<unsigned long>(m_ss[s][D3DSAMP_MAGFILTER]), static_cast<unsigned long>(m_ss[s][D3DSAMP_MIPFILTER]),
-                    static_cast<unsigned long>(m_ss[s][D3DSAMP_ADDRESSU]), static_cast<unsigned long>(m_ss[s][D3DSAMP_ADDRESSV]));
+                    static_cast<unsigned long>(m_ss[s][D3DSAMP_ADDRESSU]), static_cast<unsigned long>(m_ss[s][D3DSAMP_ADDRESSV]),
+                    sampled, sampled && sampled == rtTex ? " FEEDBACK" : "");
     }
     if (!m_boundPS) {
         for (int s = 0; s < 2; ++s) {
@@ -3136,7 +3225,16 @@ STDMETHODIMP IDirect3DDevice9GLES::DrawPrimitiveUP(D3DPRIMITIVETYPE PrimitiveTyp
     if (!pVertexStreamZeroData) return D3DERR_INVALIDCALL;
     if (!PrimitiveCount) return D3D_OK;
     traceDraw("DPUP", PrimitiveCount);
-    if (traceFrame() >= 0 && static_cast<int>(getD3D9PresentCount()) == traceFrame() && traceSkipCurrent("DPUP", PrimitiveCount)) return D3D_OK;
+    if (traceFrame() >= 0 && static_cast<int>(getD3D9PresentCount()) == traceFrame()) {
+        const float* v = static_cast<const float*>(pVertexStreamZeroData);
+        GLint box[4] = {0, 0, 0, 0};
+        glGetIntegerv(GL_SCISSOR_BOX, box);
+        std::printf("    up stride=%u scissor=%d(%d,%d,%d,%d) v0=%.2f,%.2f,%.2f,%.2f v1=%.2f,%.2f,%.2f,%.2f\n",
+                    VertexStreamZeroStride, glIsEnabled(GL_SCISSOR_TEST) ? 1 : 0, box[0], box[1], box[2], box[3],
+                    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+        if (traceSkipCurrent("DPUP", PrimitiveCount)) return D3D_OK;
+    } else if (traceFrame() >= 0 && static_cast<int>(getD3D9PresentCount()) == traceFrame() &&
+               traceSkipCurrent("DPUP", PrimitiveCount)) return D3D_OK;
     if (!prepareDraw(pVertexStreamZeroData, VertexStreamZeroStride, 0)) return D3D_OK;
     { DrawTimer timer;
     glDrawArrays(convertPrimitiveType(PrimitiveType), 0, primitiveCountToVertexCount(PrimitiveType, PrimitiveCount)); }

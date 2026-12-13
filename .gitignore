@@ -49,3 +49,9 @@ src/recomp/gen_server/
 NFSU2-diagnostico-*.zip
 
 ports/r36s/package-nfsu1/libnfs-crash.so
+
+# Локальная привязка к каталогу dxvk (не часть репозитория)
+ports/r36s/sdk/include/dxvk/native/native
+# Код, поднятый лифтом для конкретной сборки (генерируется run_lift.py)
+src/recomp/gen3/
+src/recomp/*.json
